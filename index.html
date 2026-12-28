@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Monkey movement test</title>
+<script src="https://aframe.io/releases/1.6.0/aframe.min.js"></script>
+<script>
+const HAND = 0.065;      // hand ball size (radius)
+const BODY = 0.2;       // body size
+const GRAVITY = 8.8;
+const JUMP = 1.3;       // higher = bigger jumps
+const BOUNCE = 0.35;    // 0 = no bounce when you land
+const SLIDE = 0.06;     // higher = slippier hands, 0 = sticky
+const MAX_SPEED = 7;
+
+AFRAME.registerComponent('monkey-move', {
+  init() {
+    this.vel = new THREE.Vector3();
+    this.boxes = null;
+    this.hands = ['left', 'right'].map(side => ({
+      side,
+      ball: document.querySelector('#' + side + 'Ball').object3D,
+      pos: new THREE.Vector3(), anchor: new THREE.Vector3(),
+      normal: new THREE.Vector3(), stuck: false, ready: false
+    }));
+    this.el.sceneEl.addEventListener('enter-vr', () => this.reset());
+  },
+
+  reset() {
+    this.el.object3D.position.set(0, 0, 0);
+    this.vel.set(0, 0, 0);
+    this.hands.forEach(h => { h.stuck = false; h.ready = false; });
+  },
+
+  // Push a sphere out of every solid box. Returns the surface direction if it touched.
+  collide(p, r) {
+    let hit = null;
+    for (const b of this.boxes) {
+      const c = b.clampPoint(p, new THREE.Vector3());
+      const d = p.clone().sub(c);
+      const len = d.length();
+      if (len >= r) continue;
+      if (len > 0.00001) {
+        d.divideScalar(len);
+        p.copy(c).addScaledVector(d, r);
+      } else {                      // center is inside: leave by the nearest face
+        let best = Infinity, axis, sign;
+        for (const a of ['x', 'y', 'z']) {
+          if (p[a] - b.min[a] < best) { best = p[a] - b.min[a]; axis = a; sign = -1; }
+          if (b.max[a] - p[a] < best) { best = b.max[a] - p[a]; axis = a; sign = 1; }
+        }
+        d.set(0, 0, 0)[axis] = sign;
+        p[axis] = (sign > 0 ? b.max[axis] : b.min[axis]) + sign * r;
+      }
+      hit = d;
+    }
+    return hit;
+  },
+
+  tick(time, ms) {
+    const scene = this.el.sceneEl;
+    if (!scene.is('vr-mode') || !scene.frame) return;
+    if (!this.boxes) {
+      this.boxes = [...document.querySelectorAll('.solid')].map(el => {
+        const s = new THREE.Vector3(el.getAttribute('width'), el.getAttribute('height'), el.getAttribute('depth'));
+        return new THREE.Box3().setFromCenterAndSize(el.object3D.position, s);
+      });
+    }
+    const dt = Math.min(ms / 1000, 0.033);
+    const rig = this.el.object3D.position;
+    const move = new THREE.Vector3();
+    let holding = 0;
+
+    for (const h of this.hands) {
+      // ask the headset where this controller is
+      const source = [...scene.frame.session.inputSources].find(s => s.handedness === h.side);
+      const space = source && (source.gripSpace || source.targetRaySpace);
+      const pose = space && scene.frame.getPose(space, scene.renderer.xr.getReferenceSpace());
+      if (!pose) continue;
+      // turn the hand the same way as your controller
+      const aim = scene.frame.getPose(source.targetRaySpace, scene.renderer.xr.getReferenceSpace());
+      if (aim) h.ball.quaternion.copy(aim.transform.orientation);
+      const target = new THREE.Vector3().copy(pose.transform.position).add(rig);
+      if (!h.ready) { h.pos.copy(target); h.ready = true; }
+
+      // let go when the real hand pulls away from the surface
+      if (h.stuck && target.clone().sub(h.anchor).dot(h.normal) > 0.001) h.stuck = false;
+
+      if (!h.stuck) {
+        const step = target.clone().sub(h.pos);
+        const n = Math.max(1, Math.ceil(step.length() / 0.04));
+        step.divideScalar(n);
+        for (let i = 0; i < n; i++) {
+          h.pos.add(step);
+          const hit = this.collide(h.pos, HAND);
+          if (hit) { h.stuck = true; h.anchor.copy(h.pos); h.normal.copy(hit); break; }
+        }
+        if (!h.stuck) h.pos.copy(target);
+      }
+      if (h.stuck) {
+        // let the hand slide a little along the surface
+        const slip = target.clone().sub(h.anchor).projectOnPlane(h.normal);
+        h.anchor.addScaledVector(slip, SLIDE);
+        h.pos.copy(h.anchor);
+        if (!this.collide(h.anchor.clone(), HAND + 0.01)) h.stuck = false;   // slid off an edge
+        move.add(h.anchor).sub(target); holding++;
+      }
+    }
+
+    if (holding) {
+      move.divideScalar(holding);
+      rig.add(move);
+      this.vel.lerp(move.divideScalar(dt), 0.45).clampLength(0, MAX_SPEED / JUMP);
+      this.wasHolding = true;
+    } else {
+      if (this.wasHolding) this.vel.multiplyScalar(JUMP);
+      this.wasHolding = false;
+      this.vel.y -= GRAVITY * dt;
+      rig.addScaledVector(this.vel, dt);
+    }
+
+    // body collision, so your head and chest don't go through things
+    const head = scene.camera.el.object3D.position;
+    for (const drop of [0, 0.4]) {
+      const p = head.clone().add(rig);
+      p.y -= drop;
+      const before = p.clone();
+      const hit = this.collide(p, BODY);
+      if (!hit) continue;
+      rig.add(p.sub(before));
+      const into = this.vel.dot(hit);
+      if (into < 0) this.vel.addScaledVector(hit, -into * (into < -1.5 ? 1 + BOUNCE : 1));
+      if (hit.y > 0.7 && !holding) { this.vel.x *= 0.85; this.vel.z *= 0.85; }
+    }
+
+    if (rig.y < -10) this.reset();
+    for (const h of this.hands) if (h.ready) h.ball.position.copy(h.pos);
+  }
+});
+</script>
+</head>
+<body>
+<a-scene background="color: #9fd3ff">
+  <a-entity id="rig" monkey-move>
+    <a-entity camera look-controls position="0 1.6 0"></a-entity>
+  </a-entity>
+
+  <!-- capuchin hands -->
+  <a-entity id="leftBall" position="-0.3 1 -0.4">
+    <a-sphere radius="0.052" scale="1 0.65 1.15" color="#4a2f1d"></a-sphere>
+    <a-sphere radius="0.035" scale="1 0.4 1.1" position="0 -0.025 0" color="#d9b48c"></a-sphere>
+    <a-sphere radius="0.018" position="-0.036 0 -0.066" color="#4a2f1d"></a-sphere>
+    <a-sphere radius="0.018" position="-0.012 0 -0.076" color="#4a2f1d"></a-sphere>
+    <a-sphere radius="0.018" position="0.012 0 -0.076" color="#4a2f1d"></a-sphere>
+    <a-sphere radius="0.018" position="0.036 0 -0.066" color="#4a2f1d"></a-sphere>
+    <a-sphere radius="0.022" position="0.056 -0.005 -0.015" color="#4a2f1d"></a-sphere>
+  </a-entity>
+  <a-entity id="rightBall" position="0.3 1 -0.4">
+    <a-sphere radius="0.052" scale="1 0.65 1.15" color="#4a2f1d"></a-sphere>
+    <a-sphere radius="0.035" scale="1 0.4 1.1" position="0 -0.025 0" color="#d9b48c"></a-sphere>
+    <a-sphere radius="0.018" position="-0.036 0 -0.066" color="#4a2f1d"></a-sphere>
+    <a-sphere radius="0.018" position="-0.012 0 -0.076" color="#4a2f1d"></a-sphere>
+    <a-sphere radius="0.018" position="0.012 0 -0.076" color="#4a2f1d"></a-sphere>
+    <a-sphere radius="0.018" position="0.036 0 -0.066" color="#4a2f1d"></a-sphere>
+    <a-sphere radius="0.022" position="-0.056 -0.005 -0.015" color="#4a2f1d"></a-sphere>
+  </a-entity>
+
+  <!-- the map: copy a line to add more blocks -->
+  <a-box class="solid" position="0 -0.5 0" width="30" height="1" depth="30" color="#4f8a3d"></a-box>
+  <a-box class="solid" position="0 0.3 -3" width="2" height="0.6" depth="2" color="#8a5a32"></a-box>
+  <a-box class="solid" position="3 0.75 -5" width="2" height="1.5" depth="2" color="#9c6b3f"></a-box>
+  <a-box class="solid" position="-4 2 -4" width="1" height="4" depth="4" color="#6e4526"></a-box>
+  <a-box class="solid" position="0 1.5 -8" width="5" height="3" depth="1" color="#7b7b6a"></a-box>
+</a-scene>
+</body>
+</html>
