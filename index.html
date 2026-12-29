@@ -1,0 +1,646 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Cache-Control" content="no-cache">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Monkey movement test</title>
+<script src="https://aframe.io/releases/1.6.0/aframe.min.js"></script>
+<script>
+const WALL_GRIP = 0.3;   // seconds a hand can catch a wall
+const WALL_DROP = 0.8;   // how fast you slide down a wall
+/* Movement ported to JavaScript from Another-Axiom/GorillaLocomotion.
+MIT License. Copyright (c) Another Axiom.
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+const WALL_SLIP = 0.8;   // walls are slippery: side-wall yes, climbing no
+const MAX_ARM = 1.5;
+const HAND = 0.065;      // hand ball size (radius)
+const BODY = 0.2;       // body size
+const GRAVITY = 9.8;
+const JUMP = 1.1;       // higher = bigger jumps
+const BOUNCE = 0.2;    // 0 = no bounce when you land
+const SLIDE = 0.03;     // higher = slippier hands, 0 = sticky
+const MAX_SPEED = 6.5;
+
+// ---- world ----
+function canvas(w, h) { const c = document.createElement('canvas'); c.width = w; c.height = h; return [c, c.getContext('2d')]; }
+function texture(c, rx, ry) {
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 8; t.repeat.set(rx, ry); return t;
+}
+function dabs(g, n, colors, w, h, len, thick) {
+  g.lineCap = 'round';
+  for (let i = 0; i < n; i++) {
+    const x = Math.random() * 512, y = Math.random() * 512;
+    g.strokeStyle = colors[i % colors.length]; g.lineWidth = thick;
+    g.beginPath(); g.moveTo(x, y); g.lineTo(x + (Math.random() - 0.5) * w, y + len + Math.random() * h); g.stroke();
+  }
+}
+
+// rounded, wavy wooden blocks with branches
+AFRAME.registerComponent('wood', {
+  init() { this.el.addEventListener('loaded', () => this.build()); },
+  build() {
+    const d = this.el.getAttribute.bind(this.el);
+    const size = new THREE.Vector3(+d('width'), +d('height'), +d('depth'));
+    const g = new THREE.BoxGeometry(size.x, size.y, size.z, 24, 24, 24);
+    const pos = g.attributes.position, nor = g.attributes.normal, uv = g.attributes.uv;
+    const R = Math.min(0.18, size.x / 3, size.y / 3), inner = size.clone().multiplyScalar(0.5).subScalar(R);
+    for (let i = 0; i < pos.count; i++) {
+      const p = new THREE.Vector3().fromBufferAttribute(pos, i);
+      const c = p.clone().clamp(inner.clone().negate(), inner);
+      const n = p.clone().sub(c).normalize();
+      const around = Math.atan2(p.z, p.x);
+      const wave = 0.045 * Math.sin(around * 11 + Math.sin(p.y * 3)) + 0.025 * Math.sin(p.y * 7 + p.x * 4 + p.z * 5);
+      const q = c.addScaledVector(n, R + wave);
+      uv.setXY(i, (Math.abs(nor.getX(i)) > 0.5 ? p.z : p.x) / 1.5, (Math.abs(nor.getY(i)) > 0.5 ? p.z : p.y) / 1.5);
+      pos.setXYZ(i, q.x, q.y, q.z);
+    }
+    g.computeVertexNormals();
+    const sum = {}, key = i => [pos.getX(i), pos.getY(i), pos.getZ(i)].map(v => v.toFixed(3)).join();
+    for (let i = 0; i < pos.count; i++) (sum[key(i)] ||= new THREE.Vector3()).add(new THREE.Vector3().fromBufferAttribute(nor, i));
+    for (let i = 0; i < pos.count; i++) { const v = sum[key(i)].clone().normalize(); nor.setXYZ(i, v.x, v.y, v.z); }
+
+    const [c, x] = canvas(512, 512);
+    x.fillStyle = '#6b4526'; x.fillRect(0, 0, 512, 512);
+    dabs(x, 1400, ['#4a2d17', '#83582f', '#5a3a1f', '#94683c'], 8, 60, 20, 3);
+    const bark = new THREE.MeshLambertMaterial({ map: texture(c, 1, 1) });
+    this.el.getObject3D('mesh').geometry = g;
+    this.el.getObject3D('mesh').material = bark;
+
+    const leaf = new THREE.MeshLambertMaterial({ color: '#3f6b2a' });
+    for (const side of [-1, 1]) {
+      const branch = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.08, 0.7, 10), bark);
+      branch.position.set(side * (size.x / 2 + 0.28), size.y * (side > 0 ? 0.25 : 0), side * size.z * 0.2);
+      branch.rotation.z = -side * 1.1;
+      this.el.object3D.add(branch);
+      for (let i = 0; i < 9; i++) {
+        const l = new THREE.Mesh(new THREE.SphereGeometry(0.09, 10, 8), leaf);
+        l.scale.set(1, 0.45, 0.7);
+        l.position.set(branch.position.x + side * (0.28 + Math.random() * 0.2), branch.position.y + 0.1 + Math.random() * 0.2, branch.position.z + Math.random() * 0.3 - 0.15);
+        l.rotation.set(Math.random(), Math.random() * 3, Math.random());
+        this.el.object3D.add(l);
+      }
+    }
+  }
+});
+
+// puffy cloudy sky, no sun
+AFRAME.registerComponent('clouds', {
+  init() {
+    const W = 1024, H = 512, [c, g] = canvas(W, H), img = g.createImageData(W, H);
+    const hash = (x, y, z) => { const v = Math.sin(x * 127.1 + y * 311.7 + z * 74.7) * 43758.5453; return v - Math.floor(v); };
+    const mix = THREE.MathUtils.lerp, f = t => t * t * (3 - 2 * t);
+    const noise = (x, y, z) => {
+      const i = Math.floor(x), j = Math.floor(y), k = Math.floor(z), a = f(x - i), b = f(y - j), d = f(z - k);
+      const plane = o => mix(mix(hash(i, j, k + o), hash(i + 1, j, k + o), a), mix(hash(i, j + 1, k + o), hash(i + 1, j + 1, k + o), a), b);
+      return mix(plane(0), plane(1), d);
+    };
+    for (let py = 0; py < H; py++) for (let px = 0; px < W; px++) {
+      const lat = py / H * Math.PI, lon = px / W * Math.PI * 2;
+      const x = Math.sin(lat) * Math.cos(lon) * 3, y = Math.cos(lat) * 6, z = Math.sin(lat) * Math.sin(lon) * 3;
+      let n = 0;
+      for (let o = 0; o < 5; o++) { const s = 2 ** o; n += noise(x * s + 20, y * s + 20, z * s + 20) / 2 ** (o + 1); }
+      const cloud = THREE.MathUtils.smoothstep(n, 0.38, 0.68);
+      const shade = 255 - THREE.MathUtils.smoothstep(n, 0.58, 0.82) * 55;
+      const i = (py * W + px) * 4;
+      img.data.set([mix(125, shade, cloud), mix(165, shade, cloud), mix(205, shade + 5, cloud), 255], i);
+    }
+    g.putImageData(img, 0, 0);
+    this.el.object3D.add(new THREE.Mesh(new THREE.SphereGeometry(200, 48, 32),
+      new THREE.MeshBasicMaterial({ map: texture(c, 1, 1), side: THREE.BackSide })));
+  }
+});
+
+// mirror: a flipped copy of the lobby and your arms behind the glass
+AFRAME.registerComponent('mirror', {
+  tick() {
+    const scene = this.el.sceneEl.object3D;
+    if (!this.group) {
+      this.group = new THREE.Group();
+      this.group.position.x = -3.8 * 2; this.group.scale.x = -1;
+      scene.updateMatrixWorld(true);
+      document.querySelectorAll('.room').forEach(el => {
+        const copy = el.object3D.clone();
+        this.group.add(copy);
+      });
+      this.hands = ['#leftBall', '#rightBall'].map(id => {
+        const h = document.querySelector(id).components['capuchin-hand'];
+        const hand = h.hand.clone(false), wrap = new THREE.Group(), arm = new THREE.Mesh(h.arm.geometry, h.arm.material);
+        h.hand.children.forEach(m => hand.add(new THREE.Mesh(m.geometry, m.material)));
+        wrap.add(hand); arm.frustumCulled = false;
+        hand.children.forEach(m => m.frustumCulled = false);
+        this.group.add(wrap, arm);
+        return { h, wrap, arm };
+      });
+      this.planes = [0, 1, 2, 3, 4].map(() => new THREE.Plane());
+      this.group.traverse(o => { if (o.material) { o.material = o.material.clone(); o.material.clippingPlanes = this.planes; } });
+      this.el.sceneEl.renderer.localClippingEnabled = true;
+      scene.add(this.group);
+    }
+    for (const { h, wrap, arm } of this.hands) {
+      wrap.position.copy(h.el.object3D.position); wrap.quaternion.copy(h.el.object3D.quaternion);
+      arm.visible = h.arm.visible;
+    }
+    const head = this.el.sceneEl.camera.el.object3D.position.clone().add(document.querySelector('#rig').object3D.position);
+    const inFront = head.x > -3.75;
+    this.group.visible = inFront;
+    document.querySelector('#glass').object3D.visible = !inFront;
+    document.querySelector('#outerWall').object3D.visible = !inFront;
+    if (!inFront) return;
+    // only draw the reflection where your eyes see it through the glass
+    const corner = [[0.4, 6.5], [2.4, 6.5], [2.4, 10.5], [0.4, 10.5]].map(([y, z]) => new THREE.Vector3(-3.8, y, z));
+    const middle = new THREE.Vector3(-4.8, 1.4 - (head.y - 1.4) / (head.x + 3.8), 8.5 - (head.z - 8.5) / (head.x + 3.8));
+    corner.forEach((c, i) => {
+      this.planes[i].setFromCoplanarPoints(head, c, corner[(i + 1) % 4]);
+      if (this.planes[i].distanceToPoint(middle) < 0) this.planes[i].negate();
+    });
+    this.planes[4].set(new THREE.Vector3(-1, 0, 0), -3.8);
+  }
+});
+
+// ---- parkour props ----
+AFRAME.registerComponent('prop', {
+  schema: { type: 'string' },
+  init() {
+    const k = this.data, size = 256, [c, g] = canvas(size, size);
+    if (k === 'rock') {                                   // blocky gray pixels
+      const grays = ['#5e6066', '#6a6c72', '#74767c', '#808188', '#909198'];
+      for (let x = 0; x < size; x += 16) for (let y = 0; y < size; y += 16) {
+        g.fillStyle = grays[Math.floor(Math.random() * grays.length)]; g.fillRect(x, y, 16, 16);
+      }
+    } else {                                              // dull bark
+      g.fillStyle = '#4d3a2a'; g.fillRect(0, 0, size, size);
+      dabs(g, 900, ['#33261b', '#5f4a36', '#3f2f22', '#6b5540'], 6, 30, 12, 3);
+    }
+    const map = texture(c, 1, 1);
+    if (k === 'rock') map.magFilter = THREE.NearestFilter;
+    const skin = new THREE.MeshLambertMaterial({ map });
+    const w = +this.el.getAttribute('width'), h = +this.el.getAttribute('height'), d = +this.el.getAttribute('depth');
+    const add = (geo, mat) => { const m = new THREE.Mesh(geo, mat); this.el.object3D.add(m); return m; };
+    if (k === 'rock' || k === 'wall') add(new THREE.BoxGeometry(w, h, d), skin);
+    else if (k === 'log') add(new THREE.CylinderGeometry(h / 2, h / 2, w, 20), skin).rotation.z = Math.PI / 2;
+    else {
+      const flare = k === 'stump' ? 1.3 : 1.05;
+      add(new THREE.CylinderGeometry(w / 2, w / 2 * flare, h, 24), skin);
+      const [tc, t] = canvas(256, 256);
+      t.fillStyle = '#8a7150'; t.fillRect(0, 0, 256, 256);
+      t.strokeStyle = '#5c4732'; t.lineWidth = 4;
+      for (let r = 14; r < 125; r += 14) { t.beginPath(); t.arc(128, 128, r + Math.random() * 5, 0, 7); t.stroke(); }
+      add(new THREE.CircleGeometry(w / 2, 24), new THREE.MeshLambertMaterial({ map: texture(tc, 1, 1) }))
+        .rotation.x = -Math.PI / 2;
+      this.el.object3D.children.at(-1).position.y = h / 2 + 0.002;
+    }
+  }
+});
+
+// ---- lobby textures ----
+AFRAME.registerComponent('surface', {
+  schema: { type: 'string' },
+  init() { this.el.addEventListener('loaded', () => this.build()); },
+  build() {
+    const [c, g] = canvas(512, 512), k = this.data;
+    const fill = col => { g.fillStyle = col; g.fillRect(0, 0, 512, 512); };
+    let rx = 6, ry = 6;
+    if (k === 'grass') {                                  // mottled olive
+      fill('#56660b'); rx = ry = 12;
+      const wrap = draw => { for (const ox of [-512, 0, 512]) for (const oy of [-512, 0, 512]) draw(ox, oy); };
+      for (let i = 0; i < 700; i++) {
+        const x = Math.random() * 512, y = Math.random() * 512, r = 8 + Math.random() * 34;
+        g.fillStyle = i % 2 ? 'rgba(38,52,4,0.16)' : 'rgba(118,134,22,0.14)';
+        wrap((ox, oy) => { g.beginPath(); g.arc(x + ox, y + oy, r, 0, Math.PI * 2); g.fill(); });
+      }
+      g.strokeStyle = 'rgba(30,42,3,0.35)'; g.lineWidth = 2;
+      for (let i = 0; i < 900; i++) {                     // faint little leaf marks
+        const x = Math.random() * 512, y = Math.random() * 512, a = Math.random() * 6.3;
+        wrap((ox, oy) => { g.beginPath(); g.moveTo(x + ox, y + oy);
+          g.quadraticCurveTo(x + ox + Math.cos(a) * 9, y + oy + Math.sin(a) * 2, x + ox + Math.cos(a) * 6, y + oy + Math.sin(a) * 8); g.stroke(); });
+      }
+    } else if (k === 'paint') {
+      fill('#85878a'); rx = 2; ry = 1;
+      for (let i = 0; i < 140; i++) {                    // greasy stains
+        const x = Math.random() * 512, y = Math.random() * 512, r = 15 + Math.random() * 60;
+        const s = g.createRadialGradient(x, y, 0, x, y, r);
+        s.addColorStop(0, i % 3 ? 'rgba(60,55,40,0.14)' : 'rgba(190,190,180,0.14)'); s.addColorStop(1, 'rgba(0,0,0,0)');
+        g.fillStyle = s; g.fillRect(x - r, y - r, r * 2, r * 2);
+      }
+      dabs(g, 90, ['rgba(50,45,35,0.25)', 'rgba(200,200,195,0.3)'], 4, 30, 5, 1.5);   // drips and scratches
+      dabs(g, 3000, ['rgba(40,40,40,0.2)', 'rgba(220,220,220,0.15)'], 2, 2, 0, 2);
+    } else if (k === 'ceiling') {
+      fill('#deded8'); rx = 8; ry = 7;
+      dabs(g, 1800, ['#b4b4ae', '#c8c8c2'], 4, 4, 0, 4);
+      g.strokeStyle = '#9a9a96'; g.lineWidth = 12; g.strokeRect(0, 0, 512, 512);
+    } else {
+      fill('#6f7075');
+      dabs(g, 14000, ['#5d5e63', '#85868b', '#77787d'], 5, 4, 0, 3);
+    }
+    const map = texture(c, rx, ry);
+    this.el.getObject3D('mesh').material = k === 'paint'
+      ? new THREE.MeshStandardMaterial({ map, roughness: 0.45 })
+      : new THREE.MeshBasicMaterial({ map, color: '#fff' });
+  }
+});
+
+// ---- capuchin hands ----
+function furTexture() {
+  const c = document.createElement('canvas'); c.width = c.height = 512;
+  const half = 256;
+  const g = c.getContext('2d');
+  g.fillStyle = '#54429a'; g.fillRect(0, 0, 512, 512);
+  g.fillStyle = '#94939a';
+  g.beginPath();
+  const wave = y => Math.sin(y / 512 * Math.PI * 10) * 12 + Math.sin(y / 512 * Math.PI * 26) * 6;
+  for (let y = 0; y <= 512; y += 4) g.lineTo(280 + wave(y), y);
+  for (let y = 512; y >= 0; y -= 4) g.lineTo(488 - wave(y + 90), y);
+  g.fill();
+  for (let i = 0; i < 420; i++) {                      // splatter around the edges
+    const y = Math.random() * 512;
+    const x = (i % 2 ? 280 + wave(y) : 488 - wave(y + 90)) + (Math.random() - 0.5) * 36;
+    g.beginPath(); g.arc(x, y, 1 + Math.random() * 5, 0, Math.PI * 2); g.fill();
+  }
+  g.lineCap = 'round';
+  for (let i = 0; i < 9000; i++) {                     // fur strands
+    const x = Math.random() * 512, y = Math.random() * 512;
+    g.strokeStyle = i % 2 ? 'rgba(20,10,50,0.35)' : 'rgba(190,175,240,0.28)';
+    if (x > 300 && x < 468) g.strokeStyle = 'rgba(60,60,70,0.12)';
+    g.lineWidth = 1 + Math.random() * 2;
+    g.beginPath(); g.moveTo(x, y); g.lineTo(x + Math.random() * 6 - 3, y + 8 + Math.random() * 14); g.stroke();
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+
+const SIDES = 32;
+
+// one smooth tube: fur on top, gray skin underneath, softly blended
+function tube(rings, material, allFur) {
+  const g = new THREE.BufferGeometry();
+  const count = rings * (SIDES + 1);
+  const uv = [], color = [], index = [];
+  const fur = new THREE.Color('#5a479c'), skin = new THREE.Color('#8f8f94');
+  for (let i = 0; i < rings; i++) for (let j = 0; j <= SIDES; j++) {
+    const under = allFur ? 0 : THREE.MathUtils.smoothstep(-Math.sin(j / SIDES * Math.PI * 2), 0.15, 0.75);
+    const c = fur.clone().lerp(skin, under);
+    color.push(c.r, c.g, c.b);
+    uv.push(allFur ? 0.05 + Math.abs(j / SIDES * 2 - 1) * 0.4 : j / SIDES, i / rings * 2);
+    if (i < rings - 1 && j < SIDES) {
+      const a = i * (SIDES + 1) + j, b = a + SIDES + 1;
+      index.push(a, b, a + 1, a + 1, b, b + 1);
+    }
+  }
+  g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(count * 3), 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(color, 3));
+  g.setIndex(index);
+  const mesh = new THREE.Mesh(g, material);
+  mesh.frustumCulled = false;
+  return mesh;
+}
+
+function setRing(mesh, i, center, side, up, rx, ry) {
+  for (let j = 0; j <= SIDES; j++) {
+    const a = j / SIDES * Math.PI * 2;
+    const p = center.clone().addScaledVector(side, Math.cos(a) * rx).addScaledVector(up, Math.sin(a) * ry);
+    mesh.geometry.attributes.position.setXYZ(i * (SIDES + 1) + j, p.x, p.y, p.z);
+  }
+}
+
+function finish(mesh) {
+  mesh.geometry.attributes.position.needsUpdate = true;
+  mesh.geometry.computeVertexNormals();
+  const n = mesh.geometry.attributes.normal;          // hide the seam
+  for (let i = 0; i < n.count; i += SIDES + 1) {
+    const v = new THREE.Vector3(n.getX(i) + n.getX(i + SIDES), n.getY(i) + n.getY(i + SIDES), n.getZ(i) + n.getZ(i + SIDES)).normalize();
+    n.setXYZ(i, v.x, v.y, v.z); n.setXYZ(i + SIDES, v.x, v.y, v.z);
+  }
+}
+
+// bend = 0 is open, 1 is fully curled
+function shapeFinger(f, bend) {
+  const N = 16, step = f.length / N;
+  const side = new THREE.Vector3(Math.cos(f.yaw), 0, Math.sin(f.yaw));
+  const p = f.base.clone();
+  for (let i = 0; i <= N; i++) {
+    const t = i / N;
+    const a = (0.25 + bend * f.max) * t;
+    const dir = new THREE.Vector3(Math.sin(f.yaw) * Math.cos(a), -Math.sin(a), -Math.cos(f.yaw) * Math.cos(a));
+    const up = side.clone().cross(dir);
+    let r = f.radius * (1 - 0.2 * t + 0.1 * Math.max(0, 1 - t / 0.3));
+    if (t > 0.85) r *= Math.sqrt(Math.max(0.01, 1 - ((t - 0.85) / 0.15) ** 2));   // round tip
+    setRing(f.mesh, i, p, side, up, r, r);
+    p.addScaledVector(dir, step);
+  }
+  finish(f.mesh);
+}
+
+AFRAME.registerComponent('capuchin-hand', {
+  schema: { s: { type: 'number' } },        // 1 = left, -1 = right
+  init() {
+    const s = this.data.s;
+    const material = new THREE.MeshStandardMaterial({ map: furTexture(), vertexColors: false, roughness: 0.9 });
+    const hand = new THREE.Group();
+    hand.scale.setScalar(1.36);             // hand size
+    hand.position.y = -0.03;
+    this.el.object3D.add(hand);
+
+    // arm and palm: [front-to-back position, half width, half thickness]
+    const shape = [[0.075,0.001,0.001],[0.068,0.019,0.017],[0.05,0.019,0.015],
+        [0.03,0.027,0.016],[0.01,0.035,0.017],[-0.02,0.037,0.015],[-0.04,0.035,0.012],[-0.048,0.022,0.007],[-0.051,0.001,0.001]];
+    const palm = tube(shape.length, material);
+    shape.forEach(([z, rx, ry], i) => setRing(palm, i, new THREE.Vector3(0, 0, z),
+      new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 1, 0), rx, ry));
+    const uv = palm.geometry.attributes.uv;               // wrist is all purple
+    shape.forEach(([z], i) => { if (z > 0.025) for (let j = 0; j <= SIDES; j++)
+      uv.setX(i * (SIDES + 1) + j, 0.05 + Math.abs(j / SIDES * 2 - 1) * 0.4); });
+    finish(palm);
+    hand.add(palm);
+
+    const add = (name, x, y, z, yaw, length, radius, max) => {
+      const f = { name, base: new THREE.Vector3(x, y, z), yaw, length, radius, max, mesh: tube(17, material) };
+      shapeFinger(f, 0);
+      hand.add(f.mesh);
+      return f;
+    };
+    this.fingers = [
+      add('index',  s * 0.018, 0, -0.022,  s * 0.11, 0.084, 0.0112, 2.4),
+      add('grip',  -s * 0.018, 0, -0.022, -s * 0.11, 0.084, 0.0112, 2.4),
+      add('thumb',  s * 0.018, -0.002, 0.02, s * 0.85, 0.06, 0.0115, 1.5)
+    ];
+    this.hand = hand;
+    this.arm = tube(25, material, true);
+    this.arm.visible = false;
+    this.el.sceneEl.object3D.add(this.arm);
+    this.curl = { index: 0, grip: 0, thumb: 0 };
+  },
+
+  // bend an arm from the shoulder to the wrist
+  reach(camera, rig) {
+    const s = this.data.s;
+    const yaw = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0),
+      new THREE.Euler().setFromQuaternion(camera.quaternion, 'YXZ').y);
+    const shoulder = new THREE.Vector3(-s * 0.18, -0.22, 0.06).applyQuaternion(yaw).add(camera.position).add(rig);
+    this.el.object3D.updateMatrixWorld(true);
+    const wrist = this.hand.localToWorld(new THREE.Vector3(0, 0, 0.09));
+    const end = this.hand.localToWorld(new THREE.Vector3(0, 0, 0.025));
+    const line = wrist.clone().sub(shoulder);
+    const d = line.length();
+    line.normalize();
+    const bone = Math.max(0.3, d / 2);                      // stretches if you reach far
+    const pole = new THREE.Vector3(-s * 0.7, -0.6, 0.6).applyQuaternion(yaw).projectOnPlane(line).normalize();
+    const elbow = shoulder.clone().addScaledVector(line, d / 2)
+      .addScaledVector(pole, Math.sqrt(Math.max(0, bone * bone - d * d / 4)));
+    const a = shoulder.clone().lerp(elbow, 0.8), b = wrist.clone().lerp(elbow, 0.8), c = wrist.clone().lerp(elbow, 0.2);
+    const path = new THREE.CurvePath();
+    path.add(new THREE.LineCurve3(shoulder, a));
+    path.add(new THREE.QuadraticBezierCurve3(a, elbow, b));  // smooth elbow
+    path.add(new THREE.LineCurve3(b, c));
+    path.add(new THREE.QuadraticBezierCurve3(c, wrist, end));
+    const handUp = new THREE.Vector3(0, 1, 0).applyQuaternion(this.el.object3D.quaternion);
+    for (let i = 0; i < 25; i++) {
+      const t = i / 24;
+      const dir = path.getTangentAt(t);
+      const up = handUp.clone().projectOnPlane(dir).normalize();
+      const r = i === 0 ? 0.001 : THREE.MathUtils.lerp(0.045, 0.025, t);
+      setRing(this.arm, i, path.getPointAt(t), dir.clone().cross(up), up, r, r);
+    }
+    finish(this.arm);
+    this.arm.visible = true;
+  },
+
+  move(pad, dt) {
+    const want = {
+      index: pad.buttons[0]?.value || 0,            // trigger
+      grip: pad.buttons[1]?.value || 0,             // grip
+      thumb: pad.buttons[4]?.pressed ? 1 : 0        // A or X
+    };
+    const k = 1 - Math.exp(-14 * dt);               // smooth animation
+    const before = { ...this.curl };
+    for (const n in want) this.curl[n] += (want[n] - this.curl[n]) * k;
+    for (const f of this.fingers)
+      if (Math.abs(this.curl[f.name] - before[f.name]) > 0.001) shapeFinger(f, this.curl[f.name]);
+  }
+});
+
+AFRAME.registerComponent('monkey-move', {
+  init() {
+    this.vel = new THREE.Vector3();
+    this.boxes = null;
+    this.history = [];
+    this.hands = ['left', 'right'].map(side => ({
+      side,
+      ball: document.querySelector('#' + side + 'Ball').object3D,
+      pos: new THREE.Vector3(), anchor: new THREE.Vector3(),
+      normal: new THREE.Vector3(), stuck: false, ready: false
+    }));
+    this.el.sceneEl.addEventListener('enter-vr', () => this.reset());
+  },
+
+  reset() {
+    this.el.object3D.position.set(0, 0, 9);   // spawn in the lobby
+    this.vel.set(0, 0, 0);
+    this.history = []; this.lastRig = this.lastHead = null;
+    this.hands.forEach(h => { h.stuck = false; h.ready = false; });
+  },
+
+  // Push a sphere out of every solid box. Returns the surface direction if it touched.
+  collide(p, r) {
+    let hit = null;
+    for (const b of this.boxes) {
+      const c = b.clampPoint(p, new THREE.Vector3());
+      const d = p.clone().sub(c);
+      const len = d.length();
+      if (len >= r) continue;
+      if (len > 0.00001) {
+        d.divideScalar(len);
+        p.copy(c).addScaledVector(d, r);
+      } else {                      // center is inside: leave by the nearest face
+        let best = Infinity, axis, sign;
+        for (const a of ['x', 'y', 'z']) {
+          if (p[a] - b.min[a] < best) { best = p[a] - b.min[a]; axis = a; sign = -1; }
+          if (b.max[a] - p[a] < best) { best = b.max[a] - p[a]; axis = a; sign = 1; }
+        }
+        d.set(0, 0, 0)[axis] = sign;
+        p[axis] = (sign > 0 ? b.max[axis] : b.min[axis]) + sign * r;
+      }
+      hit = d;
+    }
+    return hit;
+  },
+
+  // move a ball, stopping and sliding on surfaces
+  cast(start, r, move) {
+    const n = Math.max(1, Math.ceil(move.length() / 0.03)), step = move.clone().divideScalar(n), p = start.clone();
+    for (let i = 0; i < n; i++) {
+      p.add(step);
+      const normal = this.collide(p, r);
+      if (normal) return { pos: p, normal };
+    }
+    return null;
+  },
+
+  slideCast(start, r, move, oneHand) {
+    const first = this.cast(start, r, move);
+    if (!first) return null;
+    const slip = first.normal.y < 0.5 ? WALL_SLIP : (oneHand ? 0.001 : SLIDE);
+    const goal = start.clone().add(move);
+    const slide = goal.clone().sub(first.pos).projectOnPlane(first.normal).multiplyScalar(slip);
+    const second = this.cast(first.pos, r, slide);
+    if (second) return second;
+    const slid = first.pos.clone().add(slide);
+    return this.cast(slid, r, goal.sub(slid)) || first;
+  },
+
+  tick(time, ms) {
+    const scene = this.el.sceneEl;
+    if (!scene.is('vr-mode') || !scene.frame) return;
+    if (!this.boxes) {
+      this.boxes = [...document.querySelectorAll('.solid')].map(el => {
+        const s = new THREE.Vector3(el.getAttribute('width'), el.getAttribute('height'), el.getAttribute('depth'));
+        return new THREE.Box3().setFromCenterAndSize(el.object3D.position, s);
+      });
+    }
+    const dt = Math.max(0.005, Math.min(ms / 1000, 0.033));
+    const rig = this.el.object3D.position;
+    const camera = scene.camera.el.object3D;
+    const headPos = () => camera.position.clone().add(rig);
+
+    // gravity and momentum
+    this.vel.y -= GRAVITY * dt;
+    rig.addScaledVector(this.vel, dt);
+    for (const drop of [0, 0.4]) {
+      const p = headPos(); p.y -= drop;
+      const before = p.clone(), hit = this.collide(p, BODY);
+      if (!hit) continue;
+      rig.add(p.sub(before));
+      const into = this.vel.dot(hit);
+      if (into < 0) this.vel.addScaledVector(hit, -into);
+      if (hit.y > 0.7) { this.vel.x *= 0.9; this.vel.z *= 0.9; }
+    }
+
+    // where are the controllers?
+    const space = scene.renderer.xr.getReferenceSpace();
+    const found = [];
+    for (const h of this.hands) {
+      const source = [...scene.frame.session.inputSources].find(x => x.handedness === h.side);
+      const pose = source && scene.frame.getPose(source.gripSpace || source.targetRaySpace, space);
+      if (!pose) continue;
+      const aim = scene.frame.getPose(source.targetRaySpace, space);
+      if (aim) {
+        const roll = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), (h.side === 'left' ? 1 : -1) * Math.PI / 2);
+        h.ball.quaternion.copy(aim.transform.orientation).multiply(roll);
+      }
+      if (source.gamepad) h.ball.el.components['capuchin-hand'].move(source.gamepad, dt);
+      h.local = new THREE.Vector3().copy(pose.transform.position);
+      found.push(h);
+    }
+    const current = h => {
+      const head = headPos(), d = h.local.clone().add(rig).sub(head);
+      return head.add(d.clampLength(0, MAX_ARM));
+    };
+    for (const h of found) if (!h.ready) { h.pos.copy(current(h)); h.ready = true; h.stuck = false; }
+
+    // push the body
+    const move = new THREE.Vector3();
+    let count = 0;
+    for (const h of found) {
+      const cur = current(h);
+      const travel = cur.clone().sub(h.pos); travel.y -= 2 * GRAVITY * dt * dt;
+      const hit = this.slideCast(h.pos, HAND, travel, true);
+      h.now = !!hit;
+      if (hit) { move.add((h.stuck ? h.pos : hit.pos).clone().sub(cur)); this.vel.set(0, 0, 0); }
+      if (hit || h.stuck) count++;
+    }
+    if (count > 1) move.multiplyScalar(0.5);
+    if (!this.lastHead) this.lastHead = headPos();
+    const headHit = this.slideCast(this.lastHead, 0.16, headPos().add(move).sub(this.lastHead), false);
+    if (headHit) move.copy(headHit.pos).sub(headPos());
+    rig.add(move);
+    this.lastHead = headPos();
+
+    // final hand positions
+    for (const h of found) {
+      const cur = current(h);
+      const hit = this.slideCast(h.pos, HAND, cur.clone().sub(h.pos), count < 2);
+      h.pos.copy(hit ? hit.pos : cur);
+      h.stuck = h.now || !!hit;
+      if (h.stuck && h.pos.distanceTo(cur) > 1) { h.pos.copy(cur); h.stuck = false; }
+    }
+
+    // average speed becomes your jump
+    if (!this.lastRig) this.lastRig = rig.clone();
+    this.history.push(rig.clone().sub(this.lastRig).divideScalar(dt));
+    if (this.history.length > 6) this.history.shift();
+    this.lastRig.copy(rig);
+    const avg = this.history.reduce((t, v) => t.add(v), new THREE.Vector3()).divideScalar(this.history.length);
+    if (found.some(h => h.stuck) && avg.length() > 0.4) this.vel.copy(avg.multiplyScalar(JUMP)).clampLength(0, MAX_SPEED);
+
+    if (rig.y < -10) this.reset();
+    for (const h of this.hands) if (h.ready) {
+      h.ball.position.copy(h.pos);
+      h.ball.el.components['capuchin-hand'].reach(camera, rig);
+    }
+  }
+});
+</script>
+</head>
+<body>
+<a-scene mirror>
+  <a-entity clouds></a-entity>
+  <a-entity id="rig" position="0 0 9" monkey-move>
+    <a-entity camera look-controls position="0 1.6 0"></a-entity>
+  </a-entity>
+
+  <!-- capuchin hands -->
+  <a-entity id="leftBall" capuchin-hand="s: 1" position="-0.3 1 -0.4"></a-entity>
+  <a-entity id="rightBall" capuchin-hand="s: -1" position="0.3 1 -0.4"></a-entity>
+
+  <!-- parkour props -->
+  <a-entity class="solid" position="-11 0.35 -11" width="1.2" height="0.7" depth="1.2" prop="stump"></a-entity>
+  <a-entity class="solid" position="0 0.3 -2" width="4" height="0.6" depth="0.6" prop="log"></a-entity>
+  <a-entity class="solid" position="3 0.4 -4" width="0.6" height="0.8" depth="0.6" prop="post"></a-entity>
+  <a-entity class="solid" position="4.5 0.7 -5.5" width="0.6" height="1.4" depth="0.6" prop="post"></a-entity>
+  <a-entity class="solid" position="3 1 -7" width="0.6" height="2" depth="0.6" prop="post"></a-entity>
+  <a-entity class="solid" position="-5 1.5 -5" width="0.4" height="3" depth="5" prop="wall"></a-entity>
+  <a-entity class="solid" position="-2.5 1.5 -5" width="0.4" height="3" depth="5" prop="wall"></a-entity>
+  <a-entity class="solid" position="7 0.4 -1" width="1.4" height="0.8" depth="1.2" prop="rock"></a-entity>
+  <a-entity class="solid" position="0 0.6 -9" width="2" height="1.2" depth="1.6" prop="rock"></a-entity>
+  <a-entity class="solid" position="6 0.9 -9" width="1.6" height="1.8" depth="1.6" prop="rock"></a-entity>
+  <!-- lobby -->
+  <a-box class="solid" visible="false" position="-4 1.5 8.5" width="0.4" height="3" depth="7.4" color="#7c7e83"></a-box>
+  <a-box class="solid room" position="4 1.5 8.5" width="0.4" height="3" depth="7.4" surface="paint"></a-box>
+  <a-box class="solid room" position="0 1.5 12" width="7.6" height="3" depth="0.4" surface="paint"></a-box>
+  <a-box class="solid room" position="-2.5 1.5 5" width="2.6" height="3" depth="0.4" surface="paint"></a-box>
+  <a-box class="solid room" position="2.5 1.5 5" width="2.6" height="3" depth="0.4" surface="paint"></a-box>
+  <a-box class="solid room" position="0 2.75 5" width="2.4" height="0.5" depth="0.4" surface="paint"></a-box>
+  <a-box class="solid room" position="0 3.2 8.5" width="8.4" height="0.4" depth="7.4" surface="paint"></a-box>
+  <a-box class="solid room" position="3.45 0.35 8.5" width="0.7" height="0.7" depth="1.6" color="#5b5d61"></a-box>
+  <a-plane class="room" position="0 0.005 8.5" rotation="-90 0 0" width="7.6" height="6.8" surface="carpet"></a-plane>
+  <a-plane class="room" position="0 2.99 8.5" rotation="90 0 0" width="7.6" height="6.8" surface="ceiling"></a-plane>
+  <a-box position="-3.8 0.2 8.5" width="0.02" height="0.4" depth="7" surface="paint"></a-box>
+  <a-box position="-3.8 2.7 8.5" width="0.02" height="0.6" depth="7" surface="paint"></a-box>
+  <a-box position="-3.8 1.4 5.75" width="0.02" height="2" depth="1.5" surface="paint"></a-box>
+  <a-box position="-3.8 1.4 11.25" width="0.02" height="2" depth="1.5" surface="paint"></a-box>
+  <a-box position="-3.78 0.4 8.5" width="0.04" height="0.08" depth="4.08" color="#2b2b2e"></a-box>
+  <a-box position="-3.78 2.4 8.5" width="0.04" height="0.08" depth="4.08" color="#2b2b2e"></a-box>
+  <a-box position="-3.78 1.4 6.5" width="0.04" height="2" depth="0.08" color="#2b2b2e"></a-box>
+  <a-box position="-3.78 1.4 10.5" width="0.04" height="2" depth="0.08" color="#2b2b2e"></a-box>
+  <a-plane id="glass" position="-3.805 1.4 8.5" rotation="0 90 0" width="4" height="2" material="shader: flat; color: #7d8a94"></a-plane>
+  <a-box id="outerWall" position="-4.01 1.5 8.5" width="0.38" height="3" depth="7.42" surface="paint"></a-box>
+  <!-- computer (does nothing yet) -->
+  <a-box class="room" position="3.62 0.73 8.5" width="0.25" height="0.04" depth="0.3" color="#222"></a-box>
+  <a-box class="room" position="3.65 0.85 8.5" width="0.05" height="0.22" depth="0.08" color="#222"></a-box>
+  <a-box class="room" position="3.62 1.15 8.5" width="0.07" height="0.5" depth="0.8" color="#222"></a-box>
+  <a-plane class="room" position="3.58 1.15 8.5" rotation="0 -90 0" width="0.72" height="0.42" material="shader: flat; color: #14202b"></a-plane>
+  <a-box class="room" position="3.3 0.72 8.5" width="0.2" height="0.03" depth="0.5" color="#333"></a-box>
+  <a-text value="VERSION 8.0" align="center" color="#111" width="5" position="0 2.75 5.22"></a-text>
+
+  <!-- the map: copy a line to add more blocks -->
+  <a-box class="solid" position="0 -0.5 0" width="30" height="1" depth="30" surface="grass"></a-box>
+</a-scene>
+</body>
+</html>
